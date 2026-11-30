@@ -2,7 +2,7 @@
 Asset extractor for Frostbite 2 games.
 
 Supported games:
-- Battlefield 3
+- Battlefield 3 (20261130 Update: All DLCs supported)
 - Medal of Honor: Warfighter (Some textures are broken)
 
 ## Help, improvements and PRs are welcome!
@@ -55,7 +55,6 @@ These commands are available:
 - ``export`` Export the selection
 
 # TODO
-- Support Patch/DLCs
 - Support NonCas bundles (e.g. voice lines in BF3)
 
 # Build dependencies
