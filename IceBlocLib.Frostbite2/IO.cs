@@ -1,16 +1,18 @@
-﻿using IceBloc.Utility;
+using IceBloc.Utility;
 using IceBlocLib.Frostbite;
 using IceBlocLib.Frostbite.Database;
 using IceBlocLib.Frostbite2;
 using IceBlocLib.Utility;
 using System.Reflection;
+using System.Security.Cryptography;
+using System.Text;
 using System.Text.RegularExpressions;
 
 namespace IceBlocLib.Frostbite2;
 
 public class IO : IOInterface
 {
-    public static Dictionary<string, bool> DataBaseObjects = new();
+    public static Dictionary<string, bool> DataBaseObjects = new(StringComparer.OrdinalIgnoreCase);
     public static DbObject ActiveDataBaseObject;
     public static Catalog ActiveCatalog = null;
     public static DbMetaData MetaData;
@@ -32,7 +34,8 @@ public class IO : IOInterface
     /// </summary>
     public static bool DecryptAndCache(string path)
     {
-        if (!Path.Exists($"Cache\\{Settings.CurrentGame}\\{Path.GetFileName(path)}"))
+        string cachePath = GetCacheFilePath(path);
+        if (!File.Exists(cachePath))
         {
             using (var r = new BinaryReader(File.OpenRead(path)))
             {
@@ -69,23 +72,33 @@ public class IO : IOInterface
                 }
 
                 // Write the Catalog to file to cache it.
-                Directory.CreateDirectory($"Cache\\{Settings.CurrentGame}");
-                File.WriteAllBytes($"Cache\\{Settings.CurrentGame}\\{Path.GetFileName(path)}", data);
+                Directory.CreateDirectory(Path.GetDirectoryName(cachePath)!);
+                File.WriteAllBytes(cachePath, data);
             }
             return false;
         }
         return true;
     }
 
+    public static string GetCacheFilePath(string path)
+    {
+        string fullPath = Path.GetFullPath(path);
+        string pathHash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(fullPath)));
+        return Path.Combine("Cache", Settings.CurrentGame.ToString(), $"{pathHash}_{Path.GetFileName(path)}");
+    }
+
     public static void LoadSbFile(string path, bool isToc)
     {
         try
         {
-            ActiveDataBaseObject = DbObject.UnpackDbObject(path, out bool wasCached);
+            bool wasCached = DecryptAndCache(path);
+            using (var reader = new BinaryReader(File.OpenRead(GetCacheFilePath(path))))
+                ActiveDataBaseObject = new DbObject(reader);
             var adboData = ActiveDataBaseObject.Data as List<DbObject>;
             if (adboData is not null)
             {
                 bool isCas = false;
+                string databaseKey = GetDatabaseKey(path);
                 // Check for cas.
                 if (isToc)
                 {
@@ -95,10 +108,15 @@ public class IO : IOInterface
                             isCas = (bool)element.Data;
                     }
 
-                    DataBaseObjects.Add(Path.GetFileNameWithoutExtension(path), isCas);
+                    DataBaseObjects[databaseKey] = isCas;
+                }
+                else if (!DataBaseObjects.TryGetValue(databaseKey, out isCas))
+                {
+                    Console.WriteLine($"No matching TOC found for \"{path}\", skipping...");
+                    return;
                 }
 
-                isCas = DataBaseObjects[Path.GetFileNameWithoutExtension(path)];
+                string bundlePath = isToc ? Path.ChangeExtension(path, ".sb") : path;
 
                 foreach (var element in adboData)
                 {
@@ -106,13 +124,13 @@ public class IO : IOInterface
                     {
                         foreach (DbObject asset in element.Data as List<DbObject>)
                         {
-                            LoadDbObject(asset, false, isCas);
+                            LoadDbObject(asset, false, isCas, bundlePath);
                         }
                     }
                     // If we have pure chunks.
                     else if (element.Name == "chunks")
                     {
-                        LoadDbObject(element, true, isCas);
+                        LoadDbObject(element, true, isCas, bundlePath);
                     }
                 }
             }
@@ -131,10 +149,12 @@ public class IO : IOInterface
 
     public static void LoadNonCasFile(string path)
     {
-        // TODO
+        LoadSbFile(path, false);
     }
 
-    public static void LoadDbObject(DbObject asset, bool isChunks, bool isCas)
+    private static string GetDatabaseKey(string path) => Path.GetFullPath(Path.ChangeExtension(path, null));
+
+    public static void LoadDbObject(DbObject asset, bool isChunks, bool isCas, string bundlePath)
     {
         if (!isChunks)
         {
@@ -143,7 +163,7 @@ public class IO : IOInterface
                 // If we have RES information, use it.
                 if (!(asset.GetField("res") is null || (asset.GetField("res").Data as List<DbObject>).Count == 0))
                 {
-                    HandleResData(asset);
+                    HandleResData(asset, isCas, bundlePath);
                 }
             }
             if (Settings.LoadMode == AssetLoadMode.All || Settings.LoadMode == AssetLoadMode.OnlyEbx)
@@ -151,74 +171,77 @@ public class IO : IOInterface
                 // If we have EBX information, use it.
                 if (!(asset.GetField("ebx") is null || (asset.GetField("ebx").Data as List<DbObject>).Count == 0))
                 {
-                    HandleEbxData(asset);
+                    HandleEbxData(asset, isCas, bundlePath);
                 }
             }
             // If we have ChunkBundle information, use it.
             if (!(asset.GetField("chunks") is null || (asset.GetField("chunks").Data as List<DbObject>).Count == 0))
             {
-                HandleChunkData(asset.GetField("chunks"), isChunks, isCas);
+                HandleChunkData(asset.GetField("chunks"), isChunks, isCas, bundlePath);
             }
         }
 
         else
         {
-            HandleChunkData(asset, isChunks, isCas);
+            HandleChunkData(asset, isChunks, isCas, bundlePath);
         }
     }
 
-    public static void HandleEbxData(DbObject asset)
+    public static void HandleEbxData(DbObject asset, bool isCas, string bundlePath)
     {
         List<DbObject> ebxData = asset.GetField("ebx").Data as List<DbObject>;
 
         for (int i = 0; i < ebxData.Count; i++)
         {
-            string idString = ebxData[i].GetField("name").Data as string;
+            string idString = ebxData[i].GetField("name").Data as string ?? string.Empty;
 
             ResType type = ResType.EBX;
-            object data = ebxData[i].GetField("size").Data;
-            byte[] sha = ebxData[i].GetField("sha1").Data as byte[];
+            long size = Convert.ToInt64(ebxData[i].GetField("size").Data);
+            byte[]? sha = ebxData[i].GetField("sha1")?.Data as byte[];
+            DbObject? offset = ebxData[i].GetField("offset");
+            if (!isCas && offset is not null && sha is null)
+                sha = SHA1.HashData(Encoding.UTF8.GetBytes(idString));
+            if (sha is null)
+                continue;
 
-            // Check if we need to cast the read size to a long.
-            long size = 0;
-            if (data is int var) size = (int)data;
-            else if (data is long var1) size = (long)data;
+            if (!isCas && offset is not null)
+                ActiveCatalog.AddNonCasEntry(sha, bundlePath, Convert.ToUInt32(offset.Data), checked((int)size));
 
             var item = new AssetListItem(idString, type.ToString(), InternalAssetType.EBX, size, sha);
 
-            // Check if we already have an asset with that name (Some EBX are defined multiple times).
-            if (!Assets.ContainsKey((idString, InternalAssetType.EBX)))
-                Assets.Add((idString, InternalAssetType.EBX), item);
+            // Later Update bundles override base-game versions with the same asset name.
+            Assets[(idString, InternalAssetType.EBX)] = item;
         }
     }
 
-    public static void HandleResData(DbObject asset)
+    public static void HandleResData(DbObject asset, bool isCas, string bundlePath)
     {
         List<DbObject> resData = asset.GetField("res").Data as List<DbObject>;
 
         for (int i = 0; i < resData.Count; i++)
         {
-            string idString = resData[i].GetField("name").Data as string;
+            string idString = resData[i].GetField("name").Data as string ?? string.Empty;
 
             ResType type = (ResType)(int)resData[i].GetField("resType").Data;
-            object data = resData[i].GetField("size").Data;
-            byte[] sha = resData[i].GetField("sha1").Data as byte[];
+            long size = Convert.ToInt64(resData[i].GetField("size").Data);
+            byte[]? sha = resData[i].GetField("sha1")?.Data as byte[];
+            DbObject? offset = resData[i].GetField("offset");
+            if (!isCas && offset is not null && sha is null)
+                sha = SHA1.HashData(Encoding.UTF8.GetBytes(idString));
+            if (sha is null)
+                continue;
 
-            // Check if we need to cast the read size to a long.
-            long size = 0;
-            if (data is int var) size = (int)data;
-            else if (data is long var1) size = (long)data;
+            if (!isCas && offset is not null)
+                ActiveCatalog.AddNonCasEntry(sha, bundlePath, Convert.ToUInt32(offset.Data), checked((int)size));
 
             var item = new AssetListItem(idString, type.ToString(), InternalAssetType.RES, size, sha);
 
-            // Check if we already have an asset with that name (Some RES are defined multiple times).
-            item.GetHashCode();
-            if (!Assets.ContainsKey((idString, InternalAssetType.RES)))
-                Assets.Add((idString, InternalAssetType.RES), item);
+            // Later Update bundles override base-game versions with the same asset name.
+            Assets[(idString, InternalAssetType.RES)] = item;
         }
     }
 
-    public static void HandleChunkData(DbObject asset, bool isChunk, bool isCas)
+    public static void HandleChunkData(DbObject asset, bool isChunk, bool isCas, string bundlePath)
     {
         var chunks = asset.Data as List<DbObject>;
         for (int i = 0; i < chunks.Count; i++)
@@ -229,24 +252,16 @@ public class IO : IOInterface
 
                 if (isCas)
                 {
-                    var chunkSha = chunks[i].GetField("sha1");
+                    var chunkSha = chunks[i].GetField("sha1")?.Data as byte[];
                     if (chunkSha is not null)
                     {
-                        // Add the chunk to the database. If we fail, it means that we have a duplicate chunk.
-                        // In this case, check if the new one is larger. If yes, replace it.
+                        // Process bundles in order so Update metadata overrides the base-game mapping.
                         CatalogEntry e = new();
-                        e.SHA = chunkSha.Data as byte[];
-                        if (!ChunkTranslations.TryAdd(chunkGuid, (e, isChunk, isCas)))
-                        {
-                            if (ActiveCatalog.GetEntry(chunkSha.Data as byte[]).DataSize >
-                                ChunkTranslations[chunkGuid].Entry.DataSize)
-                            {
-                                ChunkTranslations[chunkGuid] = (e, isChunk, isCas);
-                            }
-                        }
+                        e.SHA = chunkSha;
+                        ChunkTranslations[chunkGuid] = (e, isChunk, isCas);
                         if ((chunkGuid.ToByteArray()[15] & 1) == 1)
                         {
-                            ActiveCatalog.Entries[Convert.ToBase64String(chunkSha.Data as byte[])].IsCompressed = true;
+                            ActiveCatalog.Entries[Convert.ToBase64String(chunkSha)].IsCompressed = true;
                         }
                     }
                 }
@@ -254,14 +269,13 @@ public class IO : IOInterface
                 {
                     var chunkOffset = chunks[i].GetField("offset");
                     var chunkSize = chunks[i].GetField("size");
-                    if (chunkOffset is not null)
+                    if (chunkOffset is not null && chunkSize is not null)
                     {
-                        // Add the chunk to the database. If we fail, it means that we have a duplicate chunk.
-                        // In this case, check if the new one is larger. If yes, replace it.
-                        CatalogEntry e = new();
-                        e.Offset = (uint)(long)chunkOffset.Data;
-                        e.DataSize = (int)chunkSize.Data;
-                        ChunkTranslations.TryAdd(chunkGuid, (e, isChunk, isCas));
+                        byte[] sha = SHA1.HashData(chunkGuid.ToByteArray());
+                        CatalogEntry e = ActiveCatalog.AddNonCasEntry(
+                            sha, bundlePath, Convert.ToUInt32(chunkOffset.Data), Convert.ToInt32(chunkSize.Data),
+                            (chunkGuid.ToByteArray()[15] & 1) == 1);
+                        ChunkTranslations[chunkGuid] = (e, isChunk, isCas);
                     }
                 }
             }
@@ -319,26 +333,44 @@ public class IO : IOInterface
     public static async Task LoadGame()
     {
         // Clear existing DbObject selection.
-        DataBaseObjects = new(); 
+        DataBaseObjects = new(StringComparer.OrdinalIgnoreCase);
+        ChunkTranslations = new();
 
-        // Load the cascat.
-        ActiveCatalog = new(Settings.GamePath + "\\Data\\cas.cat");
+        ActiveCatalog?.Dispose();
         Assets = new();
+        string dataFolder = Path.Combine(Settings.GamePath, "Data");
+        string baseCatalog = Path.Combine(dataFolder, "cas.cat");
+        if (!File.Exists(baseCatalog))
+            throw new FileNotFoundException("Could not find the game's Data\\cas.cat catalog.", baseCatalog);
 
-        // Get all file names in the Data\Win32\ dir.
-        LoadFolder(Settings.GamePath + "\\Data\\");
-        LoadFolder(Settings.GamePath + "\\Update\\");
+        // BF3 stores the patch catalog under Update\\Patch\\Data. Load every
+        // catalog before reading TOC/SB metadata so updated and DLC SHAs resolve.
+        string[] catalogs = Directory.EnumerateFiles(Settings.GamePath, "cas.cat", SearchOption.AllDirectories)
+            .OrderBy(path => string.Equals(Path.GetFullPath(path), Path.GetFullPath(baseCatalog), StringComparison.OrdinalIgnoreCase) ? 0 : 1)
+            .ThenBy(path => path, StringComparer.OrdinalIgnoreCase)
+            .ToArray();
+        ActiveCatalog = new Catalog(catalogs);
+
+        LoadFolder(dataFolder);
+        string updateFolder = Path.Combine(Settings.GamePath, "Update");
+        if (Directory.Exists(updateFolder))
+            LoadFolder(updateFolder);
 
     }
 
     public static void LoadFolder(string path)
     {
-        string[] files = Directory.GetFiles(path, "*", SearchOption.AllDirectories);
+        if (!Directory.Exists(path))
+            return;
+
+        string[] files = Directory.GetFiles(path, "*", SearchOption.AllDirectories)
+            .OrderBy(file => file, StringComparer.OrdinalIgnoreCase)
+            .ToArray();
         int i = 0;
         // First load all .toc files.
         foreach (var toc in files)
         {
-            if (toc.Contains(".toc"))
+            if (string.Equals(Path.GetExtension(toc), ".toc", StringComparison.OrdinalIgnoreCase))
             {
                 LoadSbFile(toc, true);
                 i++;
@@ -348,10 +380,9 @@ public class IO : IOInterface
         // Then, load all .sb files.
         foreach (var sb in files)
         {
-            if (sb.Contains(".sb"))
+            if (string.Equals(Path.GetExtension(sb), ".sb", StringComparison.OrdinalIgnoreCase))
             {
-                // No noncas yet! If the toc says the sb is noncas then skip TODO
-                if (DataBaseObjects[Path.GetFileNameWithoutExtension(sb)])
+                if (DataBaseObjects.TryGetValue(GetDatabaseKey(sb), out bool isCas) && isCas)
                     LoadSbFile(sb, false);
                 else
                     LoadNonCasFile(sb);
