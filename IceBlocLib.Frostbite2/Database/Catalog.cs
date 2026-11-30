@@ -1,4 +1,4 @@
-﻿using IceBlocLib.Frostbite2;
+using IceBlocLib.Frostbite2;
 using IceBlocLib.Utility;
 using System.IO.Compression;
 using System.Text;
@@ -9,36 +9,90 @@ public class Catalog : IDisposable
 {
     public Dictionary<string, CatalogEntry> Entries = new();
     public Dictionary<int, BinaryReader> CasStreams = new();
+    private readonly Dictionary<string, int> StreamIndices = new(StringComparer.OrdinalIgnoreCase);
+    private int nextStreamIndex;
 
-    public Catalog(string path)
+    public Catalog(string path) : this(new[] { path })
     {
-        IO.DecryptAndCache(path);
+    }
 
-        // Use the cached file for further operations.
-        using var r = new BinaryReader(File.OpenRead($"Cache\\{Settings.CurrentGame}\\{Path.GetFileName(path)}"));
-        switch (Settings.CurrentGame)
+    public Catalog(IEnumerable<string> catalogPaths)
+    {
+        foreach (string path in catalogPaths)
         {
-            case Game.Battlefield3:
-            case Game.Warfighter:
+            IO.DecryptAndCache(path);
+
+            // Catalogs in Update may share the same filename as Data\\cas.cat;
+            // the cache path therefore includes the source path identity.
+            using var r = new BinaryReader(File.OpenRead(IO.GetCacheFilePath(path)));
+            switch (Settings.CurrentGame)
                 {
-                    r.BaseStream.Position += 16;
-                    while (r.BaseStream.Position < r.BaseStream.Length)
+                case Game.Battlefield3:
+                case Game.Warfighter:
                     {
-                        CatalogEntry catEntry = r.ReadCatalogEntry();
-                        Entries[Convert.ToBase64String(catEntry.SHA)] = catEntry;
+                        r.BaseStream.Position += 16;
+                        Dictionary<int, int> catalogStreamIndices = OpenCatalogStreams(path);
+                        while (r.BaseStream.Position < r.BaseStream.Length)
+                        {
+                            CatalogEntry catEntry = r.ReadCatalogEntry();
+                            if (catalogStreamIndices.TryGetValue(catEntry.CasFileIndex, out int streamIndex))
+                                catEntry.CasFileIndex = streamIndex;
+
+                            // Later catalogs (such as the Patch catalog) take
+                            // precedence when the same SHA appears more than once.
+                            Entries[Convert.ToBase64String(catEntry.SHA)] = catEntry;
+                        }
                     }
-                    foreach (var file in Directory.EnumerateFiles(Settings.GamePath + "\\Data", "*.cas"))
-                    {
-                        // Get the index number of the cas archive by removing "cas_" and the file extension.
-                        int index = int.Parse(Path.GetFileNameWithoutExtension(file).Replace("cas_", ""));
-                        // Open the file corresponding to the cas archive index.
-                        CasStreams.Add(index, new(File.OpenRead(file), Encoding.ASCII, true));
-                    }
-                }
-                break;
-            default:
-                break;
+                    break;
+                default:
+                    break;
+            }
         }
+    }
+
+    private Dictionary<int, int> OpenCatalogStreams(string catalogPath)
+    {
+        string catalogDirectory = Path.GetDirectoryName(Path.GetFullPath(catalogPath))!;
+        Dictionary<int, int> catalogStreamIndices = new();
+
+        foreach (string file in Directory.EnumerateFiles(catalogDirectory, "cas_*.cas", SearchOption.TopDirectoryOnly))
+        {
+            string fileName = Path.GetFileNameWithoutExtension(file);
+            if (!fileName.StartsWith("cas_", StringComparison.OrdinalIgnoreCase) ||
+                !int.TryParse(fileName.AsSpan(4), out int catalogIndex))
+                continue;
+
+            int streamIndex = OpenStream(file);
+            catalogStreamIndices[catalogIndex] = streamIndex;
+        }
+
+        return catalogStreamIndices;
+    }
+
+    private int OpenStream(string path)
+    {
+        string fullPath = Path.GetFullPath(path);
+        if (StreamIndices.TryGetValue(fullPath, out int existingIndex))
+            return existingIndex;
+
+        int index = nextStreamIndex++;
+        CasStreams.Add(index, new(File.OpenRead(fullPath), Encoding.ASCII, true));
+        StreamIndices.Add(fullPath, index);
+        return index;
+    }
+
+    public CatalogEntry AddNonCasEntry(byte[] sha, string bundlePath, uint offset, int dataSize, bool isCompressed = false)
+    {
+        CatalogEntry entry = new()
+        {
+            SHA = sha,
+            Offset = offset,
+            DataSize = dataSize,
+            CasFileIndex = OpenStream(bundlePath),
+            IsCompressed = isCompressed
+        };
+        Entries[Convert.ToBase64String(sha)] = entry;
+        return entry;
     }
 
     public CatalogEntry GetEntry(byte[] sha)
